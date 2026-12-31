@@ -102,6 +102,7 @@ MAX_SKILLS = 3            # combined_data.csv 每个精灵最多展示几个技�
 #   combined_data.csv     精灵 → 最多 3 个技能石 + 获取条件（视图，由聚合页算出）
 #   evo_chains.csv / skill_stones.csv  进化链 / 图鉴课题聚合页
 #   features_data.csv     特性图鉴（每个特性一行，含介绍与拥有精灵）
+#   pvp_ranked_bans.csv   闪耀大赛排位禁用技能（精灵 × 禁用技能，跟随 update 更新）
 SNAP_DIR = '.snapshots'   # 最近两次抓取的键集合，作为「连续两次缺失才淘汰」的基底
 SNAP_KEEP = 2
 SPIRIT_FIELDS = ['序号', '精灵名称', '精灵阶数', '进化位置', '主属性',
@@ -116,6 +117,7 @@ FEATURE_FIELDS = ['特性编号', '特性名称', '特性介绍', '主属性', '
                   '拥有精灵数', '拥有精灵']
 CATALOG_FIELDS = ['精灵名称', '技能ID', '技能名称', '来源类型', '学习等级',
                   '血脉属性', '技能系别', '技能类别', '威力', '能耗', '技能描述', '顺序']
+BAN_FIELDS = ['精灵名称', '技能系别', '技能名称']
 
 F_SPIRITS = 'spirits_data_all.csv'
 F_SPIRITS_XLSX = 'spirits_data_all.xlsx'
@@ -126,6 +128,7 @@ F_EVO = 'evo_chains.csv'
 F_STONES = 'skill_stones.csv'
 F_FEATURES = 'features_data.csv'
 F_CATALOG = 'skill_catalog.csv'
+F_BANS = 'pvp_ranked_bans.csv'
 STONE_FIELDS = ['序号', '精灵名称', '类别', '条件', '奖励ID']
 
 # 每张表的记录键：用于快照比对与合并去重（键变了就视为「旧记录消失 + 新记录出现」）
@@ -138,6 +141,7 @@ TABLE_KEYS = {
                              ('家族', '分支', '源精灵', '目标精灵', '进化条件')),
     'features': lambda r: str(r.get('特性编号') or r.get('特性名称', '')),
     'catalog': lambda r: f"{r.get('精灵名称', '')}|{r.get('技能名称', '')}|{r.get('来源类型', '')}",
+    'bans': lambda r: f"{r.get('精灵名称', '')}|{r.get('技能名称', '')}",
 }
 
 
@@ -1102,19 +1106,38 @@ def parse_skill_catalog(page, pet_name):
     return rows
 
 
+def parse_pet_ranked_bans(page, pet_name):
+    """精灵页「闪耀大赛排位禁用技能」：每个被禁技能一行，无禁用返回空列表。"""
+    rows = []
+    for panel in page.css('.sd-p-ranked-bans'):
+        for c in panel.css('.sd-p-research-skill'):
+            a = c.css('a[title]')
+            name = (a[0].attrib.get('title') or '').strip() if a else text_of(c, 'a')
+            if not name or is_placeholder(name):
+                continue
+            skill_type = text_of(c, '.sd-type span')
+            if not skill_type:
+                img = c.css('.sd-type img')
+                skill_type = (img[0].attrib.get('alt') or '').strip() if img else ''
+            rows.append({'精灵名称': pet_name, '技能系别': skill_type,
+                         '技能名称': name})
+    return rows
+
+
 def parse_pet_full(page, pet_name):
-    """精灵详情页：同时解析技能来源与进化链（复用同一次抓取）"""
+    """精灵详情页：同时解析技能来源、进化链、技能总表与排位禁用技能（复用同一次抓取）"""
     skills = [normalize_source_row(r) for r in parse_pet_skills(page, pet_name)
               if not is_placeholder(r['精灵名称']) and not is_placeholder(r['技能名称'])]
     return {'skills': skills, 'evo': parse_evo_chain(page, pet_name),
-            'catalog': parse_skill_catalog(page, pet_name)}
+            'catalog': parse_skill_catalog(page, pet_name),
+            'bans': parse_pet_ranked_bans(page, pet_name)}
 
 
 def crawl_sources(names):
     """精灵 × 技能 来源表 + 进化链（自学/技能石/血脉/传说，含获取条件）。
 
-    复用精灵详情页的同一次抓取，同时取出技能来源、进化链与技能总表，避免二次请求。
-    返回 (skills_rows, evo_by_spirit, catalog_rows)。
+    复用精灵详情页的同一次抓取，同时取出技能来源、进化链、技能总表与排位禁用技能，避免二次请求。
+    返回 (skills_rows, evo_by_spirit, catalog_rows, ban_rows)。
     """
     print(f"\n===== 抓取精灵详情页（技能表 + 进化链）=====")
     targets = [(n, BASE + quote(n)) for n in names]
@@ -1135,16 +1158,17 @@ def crawl_sources(names):
                 got[n] = data
             if i % 20 == 0 or i == len(missing):
                 print(f"  补抓 {i}/{len(missing)}")
-    skills, evo_by, catalog = [], {}, []
+    skills, evo_by, catalog, bans = [], {}, [], []
     for n in names:
         d = got.get(n)
         if d:
             skills.extend(d['skills'])
             evo_by[n] = d['evo']
             catalog.extend(d.get('catalog', []))
-    print(f"技能来源共 {len(skills)} 条，技能总表 {len(catalog)} 条"
-          f"（{len(got)}/{len(names)} 个精灵）；进化链待合并")
-    return skills, evo_by, catalog
+            bans.extend(d.get('bans', []))
+    print(f"技能来源共 {len(skills)} 条，技能总表 {len(catalog)} 条，"
+          f"排位禁用技能 {len(bans)} 条（{len(got)}/{len(names)} 个精灵）；进化链待合并")
+    return skills, evo_by, catalog, bans
 
 
 # ====================== 读写 ======================
@@ -1245,6 +1269,12 @@ def sort_catalog(rows, spirits):
 
 def sort_features(rows):
     return sorted(rows, key=lambda r: (str(r.get('特性编号', '')), r.get('特性名称', '')))
+
+
+def sort_bans(rows, spirits):
+    order = _spirit_order(spirits)
+    return sorted(rows, key=lambda r: (
+        order.get(r.get('精灵名称', ''), 10 ** 9), r.get('技能名称', '')))
 
 
 # ====================== 合并（最近两次快照 + 覆盖更新 + 缺失淘汰）======================
@@ -1629,7 +1659,7 @@ def mark_quest(spirits, sources, stones=None):
 
 
 def check_data(spirits, skills, sources, combined, evo, stones=None, label='',
-               features=None, catalog=None):
+               features=None, catalog=None, bans=None):
     """检查数据完整性，返回 (统计 dict, 问题 list)"""
     stats, issues = {}, []
 
@@ -1737,6 +1767,16 @@ def check_data(spirits, skills, sources, combined, evo, stones=None, label='',
             issues.append(f'技能总表：{len(no_cat)} 个精灵没有技能卡记录（疑似限流），'
                           f'如 {sorted(no_cat)[:5]}')
 
+    # ---- 闪耀大赛排位禁用技能 ----
+    if bans is not None:
+        stats['排位禁用行数'] = len(bans)
+        stats['排位禁用精灵'] = len({r.get('精灵名称', '') for r in bans})
+        stats['排位禁用技能'] = len({r.get('技能名称', '') for r in bans})
+        known = {r.get('精灵名称', '') for r in spirits}
+        unknown = sorted({r.get('精灵名称', '') for r in bans} - known)
+        if unknown:
+            issues.append(f'排位禁用：{len(unknown)} 个精灵名在精灵表找不到，如 {unknown[:5]}')
+
     # ---- 输出 ----
     print(f"\n===== 体检{'：' + label if label else ''} =====")
     for k, v in stats.items():
@@ -1780,6 +1820,7 @@ EMPTY_FIELD_RULES = {
     'stones': ('序号', '条件'),
     'features': ('特性名称',),
     'catalog': ('精灵名称', '技能名称'),
+    'bans': ('精灵名称', '技能名称'),
 }
 
 
@@ -1791,11 +1832,12 @@ def preflight(old, new, fresh=None, required=None, force=None):
         if not new.get(table):
             problems.append(f'{table}: 写入结果为空')
     for table, rows in (fresh or {}).items():
-        if not rows:
+        # 排位禁用表允许为空（赛季可能没有任何禁用技能），不参与空表/暴跌熔断
+        if not rows and table != 'bans':
             problems.append(f'{table}: 本次抓取解析为 0 条')
     for table, rows in new.items():
         old_rows = old.get(table) or []
-        if old_rows and len(rows) < len(old_rows) * (1 - MAX_DROP_RATIO):
+        if table != 'bans' and old_rows and len(rows) < len(old_rows) * (1 - MAX_DROP_RATIO):
             pct = (1 - len(rows) / len(old_rows)) * 100
             problems.append(f'{table}: 行数 {len(old_rows)} -> {len(rows)}，下降 {pct:.1f}% '
                             f'超过 {int(MAX_DROP_RATIO * 100)}%')
@@ -1878,7 +1920,7 @@ def write_update_summary(status, stats, issues, started_at, problems=None):
 
 # ====================== 主流程 ======================
 def write_all(spirits, skills, sources, combined, evo, stones, label,
-              features=None, catalog=None):
+              features=None, catalog=None, bans=None):
     save_csv(spirits, F_SPIRITS, SPIRIT_FIELDS)
     save_xlsx(spirits, F_SPIRITS_XLSX, SPIRIT_FIELDS)
     save_csv(skills, F_SKILLS, SKILL_FIELDS)
@@ -1891,8 +1933,10 @@ def write_all(spirits, skills, sources, combined, evo, stones, label,
         save_csv(features, F_FEATURES, FEATURE_FIELDS)
     if catalog is not None:
         save_csv(catalog, F_CATALOG, CATALOG_FIELDS)
+    if bans is not None:
+        save_csv(bans, F_BANS, BAN_FIELDS)
     return check_data(spirits, skills, sources, combined, evo, stones, label,
-                      features, catalog)
+                      features, catalog, bans)
 
 
 def run_update():
@@ -1921,11 +1965,13 @@ def run_update():
     old_stones = read_csv(F_STONES, STONE_FIELDS)
     old_features = read_csv(F_FEATURES, FEATURE_FIELDS)
     old_catalog = read_csv(F_CATALOG, CATALOG_FIELDS)
+    old_bans = read_csv(F_BANS, BAN_FIELDS)
 
     if old_spirits and old_skills:
         print(f"已有数据：精灵 {len(old_spirits)} / 技能 {len(old_skills)} / "
-              f"来源 {len(old_sources)} / 合并表 {len(old_combined)}")
-        check_data(old_spirits, old_skills, old_sources, old_combined, old_evo, label='上次数据')
+              f"来源 {len(old_sources)} / 合并表 {len(old_combined)} / 排位禁用 {len(old_bans)}")
+        check_data(old_spirits, old_skills, old_sources, old_combined, old_evo,
+                   label='上次数据', bans=old_bans)
     else:
         print("未发现已有数据，本次将全量建立")
 
@@ -1941,7 +1987,8 @@ def run_update():
         print(problems[0])
         write_update_summary('aborted', {}, [], started, problems)
         return
-    new_sources, new_evo_by, new_catalog = crawl_sources([r['精灵名称'] for r in new_spirits])
+    new_sources, new_evo_by, new_catalog, new_bans = crawl_sources(
+        [r['精灵名称'] for r in new_spirits])
     new_features, _ = crawl_features()
 
     if old_spirits:
@@ -1970,6 +2017,7 @@ def run_update():
     features = sort_features(features)
     mark_traits(spirits, owners_map_from_features(features))
     catalog, k_catalog = merge_table('catalog', old_catalog, new_catalog, pk.get('catalog'))
+    bans, k_bans = merge_table('bans', old_bans, new_bans, pk.get('bans'))
 
     # 进化链：按本次精灵页重建；整轮为空时保留旧数据，且不推进淘汰计数
     new_evo = sort_evo(enrich_evo_no(build_evo_chains(new_evo_by), spirits))
@@ -1986,15 +2034,18 @@ def run_update():
     skills = sort_skills(skills)
     sources = sort_sources(sources, spirits)
     catalog = sort_catalog(catalog, spirits)
+    bans = sort_bans(bans, spirits)
     combined = build_combined(spirits, sources, stones)
 
     old_map = {'spirits': old_spirits, 'skills': old_skills, 'sources': old_sources,
                'stones': old_stones, 'features': old_features, 'catalog': old_catalog,
-               'evo': old_evo}
+               'evo': old_evo, 'bans': old_bans}
     new_map = {'spirits': spirits, 'skills': skills, 'sources': sources,
-               'stones': stones, 'features': features, 'catalog': catalog, 'evo': evo}
+               'stones': stones, 'features': features, 'catalog': catalog, 'evo': evo,
+               'bans': bans}
     fresh = {'spirits': new_spirits, 'skills': new_skills, 'sources': new_sources,
-             'stones': new_stones, 'features': new_features, 'catalog': new_catalog}
+             'stones': new_stones, 'features': new_features, 'catalog': new_catalog,
+             'bans': new_bans}
     problems = preflight(old_map, new_map, fresh=fresh,
                          required=('spirits', 'skills', 'sources', 'stones',
                                    'features', 'catalog'))
@@ -2005,15 +2056,16 @@ def run_update():
         write_update_summary('aborted', {}, [], started, problems)
         return
 
-    check_data(spirits, skills, sources, combined, evo, stones, '写前复检', features, catalog)
+    check_data(spirits, skills, sources, combined, evo, stones, '写前复检',
+               features, catalog, bans)
     stats, issues = write_all(spirits, skills, sources, combined, evo, stones,
-                              '合并后复检', features, catalog)
+                              '合并后复检', features, catalog, bans)
     if OFFLINE:
         print("[离线] 跳过快照保存与缓存状态提交")
     else:
         save_snapshot({'spirits': k_spirits, 'skills': k_skills, 'sources': k_sources,
                        'stones': k_stones, 'evo': k_evo, 'features': k_features,
-                       'catalog': k_catalog})
+                       'catalog': k_catalog, 'bans': k_bans})
         commit_state()
     write_update_summary('success', stats, issues, started)
     print("\n更新完成")
@@ -2031,7 +2083,9 @@ def run_check():
     stones = read_csv(F_STONES, STONE_FIELDS) if os.path.exists(F_STONES) else None
     features = read_csv(F_FEATURES, FEATURE_FIELDS) if os.path.exists(F_FEATURES) else None
     catalog = read_csv(F_CATALOG, CATALOG_FIELDS) if os.path.exists(F_CATALOG) else None
-    check_data(spirits, skills, sources, combined, evo, stones, '当前数据', features, catalog)
+    bans = read_csv(F_BANS, BAN_FIELDS) if os.path.exists(F_BANS) else None
+    check_data(spirits, skills, sources, combined, evo, stones, '当前数据',
+               features, catalog, bans)
 
 
 def run_rebuild():
@@ -2146,7 +2200,7 @@ def run_skillcatalog():
     if not names:
         print("未找到精灵图鉴数据，请先运行 nrc_scraper.py")
         return
-    _, _, catalog = crawl_sources(names)
+    _, _, catalog, _ = crawl_sources(names)
     if not catalog:
         print("未解析到技能卡，未改动数据文件")
         return

@@ -46,6 +46,17 @@ def test_parse_pet_full_real_page():
     assert blood and all(r['血脉属性'].endswith('血脉') for r in blood)
 
 
+def test_parse_pet_ranked_bans_real_page():
+    rows = n.parse_pet_ranked_bans(load_page('pet_bans.html'), '阿布')
+    assert rows == [
+        {'精灵名称': '阿布', '技能系别': '普通系', '技能名称': '先发制人'},
+        {'精灵名称': '阿布', '技能系别': '火系', '技能名称': '火焰切割'},
+        {'精灵名称': '阿布', '技能系别': '火系', '技能名称': '花火'},
+    ]
+    # 无禁用技能的形态返回空列表
+    assert n.parse_pet_ranked_bans(load_page('pet_demo.html.gz'), '迪莫') == []
+
+
 def test_parse_feature_catalog_real_page():
     rows, owners_map = n.parse_feature_catalog(load_page('features.html.gz'))
     assert len(rows) > 250
@@ -158,6 +169,11 @@ def test_preflight_blocks_drop_and_empty_fields(capsys):
     assert problems == []
     assert '--force' in capsys.readouterr().out
 
+    # 排位禁用表允许清空（赛季无禁用），不触发暴跌/空表熔断
+    old_bans = [{'精灵名称': '阿布', '技能系别': '普通系', '技能名称': '先发制人'}]
+    assert n.preflight({'bans': old_bans}, {'bans': []},
+                       fresh={'bans': []}, force=False) == []
+
 
 def test_sort_sources_and_adaptive_limiter():
     spirits = [{'序号': '1', '精灵名称': 'B'}, {'序号': '2', '精灵名称': 'A'}]
@@ -166,6 +182,10 @@ def test_sort_sources_and_adaptive_limiter():
             {'精灵名称': 'A', '来源类型': '自学', '技能名称': 'z'}]
     assert [(r['精灵名称'], r['来源类型']) for r in n.sort_sources(rows, spirits)] == [
         ('B', '血脉'), ('A', '自学'), ('A', '传说')]
+    bans = [{'精灵名称': 'B', '技能名称': 'x'}, {'精灵名称': 'A', '技能名称': 'z'},
+            {'精灵名称': 'A', '技能名称': 'y'}]
+    assert [(r['精灵名称'], r['技能名称']) for r in n.sort_bans(bans, spirits)] == [
+        ('B', 'x'), ('A', 'y'), ('A', 'z')]
 
     lim = n.AdaptiveLimiter(max_workers=3, delay=0.3)
     lim.on_throttled(retry_after=2)
