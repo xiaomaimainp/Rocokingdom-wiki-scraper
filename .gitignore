@@ -12,5 +12,11 @@ backup/
 # 最近两次抓取的快照基底
 .snapshots/
 
-# Editor
+# 本地 HTML / 解析缓存与运行摘要（可随时重建，不入库）
+.cache/
+update_summary.json
+update_summary.md
+
+# 测试与编辑器缓存
+.pytest_cache/
 .vscode/

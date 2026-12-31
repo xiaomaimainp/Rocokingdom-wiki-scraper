@@ -9,25 +9,35 @@
     StealthyFetcher  —— 兜底（BWiki 对高频请求返回「简化页」时自动切换）
 
 用法：
-    python nrc_scraper.py            # 抓取 → 体检 → 合并 → 复检
+    python nrc_scraper.py            # 抓取 → 体检 → 合并 → 复检（增量，只抓 revid 变化的页面）
     python nrc_scraper.py check      # 只体检已有数据文件，不联网
     python nrc_scraper.py rebuild    # 不联网，用已有 CSV 重算合并表
     python nrc_scraper.py skillstones # 抓取图鉴课题聚合页，生成 skill_stones.csv（技能石）
     python nrc_scraper.py validate   # 用聚合页交叉验证主爬取的技能石课题
     python nrc_scraper.py features   # 抓取特性图鉴，生成 features_data.csv 并补精灵表特性两列
     python nrc_scraper.py normalize  # 不联网，统一来源表的「来源类型」「等级」写法
-    python nrc_scraper.py skillcatalog # 抓全部精灵页，生成 skill_catalog.csv（含血脉属性）
+    python nrc_scraper.py skillcatalog # 抓取精灵页（增量），生成 skill_catalog.csv（含血脉属性）
+
+选项：
+    --force     忽略数量熔断/关键字段空值率熔断，强制写入
+    --offline   不联网，只用 .cache/ 里的本地缓存（HTML / 解析结果）重跑
 """
 import csv
+import gzip
+import hashlib
 import logging
 import os
 import random
 import re
+import shutil
+import subprocess
 import sys
+import threading
 import time
 from collections import defaultdict
 from concurrent.futures import ThreadPoolExecutor, as_completed
-from urllib.parse import quote
+from contextlib import contextmanager
+from urllib.parse import quote, urlencode
 import html as _html
 import json
 
@@ -36,6 +46,7 @@ for _s in (sys.stdout, sys.stderr):
     if hasattr(_s, 'reconfigure'):
         getattr(_s, 'reconfigure')(encoding='utf-8')
 
+from scrapling import Selector
 from scrapling.fetchers import Fetcher, StealthyFetcher
 
 from openpyxl import Workbook
@@ -46,11 +57,36 @@ BASE = "https://wiki.biligame.com/nrc/"
 SPIRIT_URL = BASE + quote("精灵图鉴")
 SKILL_URL = BASE + quote("技能图鉴")
 FEATURE_URL = BASE + quote("特性图鉴")
+QUEST_URL = BASE + quote("图鉴课题")
+QUEST_TPL_URL = BASE + quote("模板:图鉴课题")
+API_URL = BASE + "api.php"
 
-MAX_WORKERS = 3           # 并发数（调大会触发 BWiki 限流）
-REQUEST_DELAY = 0.3       # 每个请求前的固定间隔（秒）
+MAX_WORKERS = 3           # 并发数上限（调大会触发 BWiki 限流）
+REQUEST_DELAY = 0.3       # 每个请求前的最小间隔（秒），限流时自适应拉长
+MAX_REQUEST_DELAY = 8.0   # 自适应限流的最大请求间隔（秒）
 RETRY_TIMES = 3           # Fetcher 失败重试次数
 SERIAL_GAP = 2.0          # 串行补抓的间隔（秒）
+API_BATCH = 25            # MediaWiki API 每次查询的标题数（保守取 25，避免 URL 过长）
+MAX_DROP_RATIO = 0.10     # 写前熔断：表行数较旧数据下降超过 10% 则中止
+MAX_EMPTY_RATIO = 0.05    # 写前熔断：关键字段空值率超过 5% 则中止
+CACHE_DIR = '.cache'
+PAGE_CACHE_DIR = os.path.join(CACHE_DIR, 'pages')
+PARSED_CACHE_DIR = os.path.join(CACHE_DIR, 'parsed')
+STATE_FILE = os.path.join(CACHE_DIR, 'state.json')
+SUMMARY_JSON = 'update_summary.json'
+SUMMARY_MD = 'update_summary.md'
+FIRECRAWL_BIN = (os.environ.get('FIRECRAWL_LOCAL_BIN') or shutil.which('firecrawl-local')
+                 or r'D:\Program Files\FirecrawlLocal\bin\firecrawl-local.exe')
+PARSER_HASH = hashlib.sha256(open(__file__, 'rb').read()).hexdigest()[:12]
+FORCE = False             # --force：跳过写前熔断
+OFFLINE = False           # --offline：只用本地缓存，不联网
+TEMPLATE_FP = ''          # 模板/模块全局指纹
+FORCE_REFRESH = False     # 模板/模块变化时本次全量刷新
+STATE = {}
+RUN_STATS = defaultdict(int)
+MERGE_STATS = {}
+LIMITER = None            # AdaptiveLimiter，在下方定义后初始化
+_MISSING = object()
 
 STAGE_MAP = {'1': '一阶', '2': '二阶', '3': '三阶'}
 SHINY_MAP = {'no': '否', 'yes': '是'}
@@ -105,7 +141,7 @@ TABLE_KEYS = {
 }
 
 
-# ====================== 日志 ======================
+# ====================== 日志与原子写 ======================
 class _Tee:
     """把输出同时写到多个流（控制台 + UTF-8 日志文件）"""
 
@@ -132,19 +168,335 @@ class _Tee:
 
 
 def setup_logging():
-    log_path = f'nrc_scraper_{time.strftime("%Y%m%d_%H%M%S")}.log'
+    stamp = time.strftime("%Y%m%d_%H%M%S")
+    log_path = f'nrc_scraper_{stamp}.log'
     log_fh = open(log_path, 'a', encoding='utf-8', buffering=1)
     sys.stdout = _Tee(sys.__stdout__, log_fh)
     sys.stderr = _Tee(sys.__stderr__, log_fh)
-    # Scrapling 在导入时就把 handler 绑到了原始 stderr，需要改指向 tee
-    for h in logging.getLogger('scrapling').handlers:
+    # Scrapling 的 INFO 单独写文件，控制台只保留 WARNING 及以上
+    scrapling_log = f'nrc_scrapling_{stamp}.log'
+    slog = logging.getLogger('scrapling')
+    for h in slog.handlers:
         if isinstance(h, logging.StreamHandler) and not isinstance(h, logging.FileHandler):
-            h.setStream(sys.stderr)
-    print(f"运行日志已写入: {log_path}")
+            h.setLevel(logging.WARNING)
+            h.setStream(sys.stderr)      # 模块导入时绑定的是原始 stderr，需要改指向 tee
+    if not any(isinstance(h, logging.FileHandler) for h in slog.handlers):
+        fh = logging.FileHandler(scrapling_log, encoding='utf-8')
+        fh.setLevel(logging.INFO)
+        fh.setFormatter(logging.Formatter('%(asctime)s %(levelname)s %(message)s'))
+        slog.addHandler(fh)
+    slog.setLevel(logging.INFO)
+    print(f"运行日志已写入: {log_path}（Scrapling 详情: {scrapling_log}）")
     return log_path
 
 
-# ====================== 抓取底层 ======================
+def _tmp_path(path):
+    return f"{path}.{os.getpid()}.{threading.get_ident()}.tmp"
+
+
+def _atomic_write_bytes(path, data):
+    tmp = _tmp_path(path)
+    try:
+        with open(tmp, 'wb') as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _atomic_write_text(path, text, encoding='utf-8'):
+    tmp = _tmp_path(path)
+    try:
+        with open(tmp, 'w', encoding=encoding, newline='') as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _read_json(path, default=None):
+    try:
+        with open(path, encoding='utf-8') as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def _write_json(path, data):
+    parent = os.path.dirname(path)
+    if parent:
+        os.makedirs(parent, exist_ok=True)
+    _atomic_write_text(path, json.dumps(data, ensure_ascii=False, indent=1))
+
+
+# ====================== 缓存与 MediaWiki API 增量 ======================
+def _sha1(text):
+    return hashlib.sha1(str(text).encode('utf-8')).hexdigest()
+
+
+def _parsed_path(kind, key):
+    return os.path.join(PARSED_CACHE_DIR, kind, _sha1(key) + '.json')
+
+
+def _raw_path(url, revid):
+    name = str(revid) if revid is not None else _sha1(url)
+    return os.path.join(PAGE_CACHE_DIR, name + '.html.gz')
+
+
+def _load_state():
+    data = _read_json(STATE_FILE, {})
+    return data if isinstance(data, dict) else {}
+
+
+def save_state(template_fp):
+    payload = {'template_fp': template_fp, 'time': time.strftime('%Y-%m-%d %H:%M:%S')}
+    _write_json(STATE_FILE, payload)
+
+
+def response_body_bytes(page):
+    body = getattr(page, 'body', b'') or b''
+    return body.encode('utf-8') if isinstance(body, str) else body
+
+
+def response_text(page):
+    return response_body_bytes(page).decode('utf-8', 'replace')
+
+
+def load_raw_cache(url, revid):
+    path = _raw_path(url, revid)
+    try:
+        with gzip.open(path, 'rb') as f:
+            html = f.read().decode('utf-8', 'replace')
+    except (OSError, EOFError, gzip.BadGzipFile):
+        return None
+    return Selector(html, url=url)
+
+
+def save_raw_cache(url, revid, html_bytes):
+    path = _raw_path(url, revid)
+    os.makedirs(PAGE_CACHE_DIR, exist_ok=True)
+    _atomic_write_bytes(path, gzip.compress(html_bytes))
+
+
+def get_cached_parsed(kind, key, revid):
+    """返回缓存的解析结果；未命中/解析器版本变化/revid 变化返回 _MISSING。"""
+    if FORCE_REFRESH and not OFFLINE:
+        return _MISSING
+    data = _read_json(_parsed_path(kind, key))
+    if not isinstance(data, dict) or data.get('parser') != PARSER_HASH:
+        return _MISSING
+    if revid is None:
+        if not OFFLINE:
+            return _MISSING
+    elif data.get('revid') != revid:
+        return _MISSING
+    return data.get('data')
+
+
+def save_parsed_cache(kind, key, revid, data):
+    if revid is None:
+        return
+    _write_json(_parsed_path(kind, key),
+                {'revid': revid, 'parser': PARSER_HASH, 'data': data})
+
+
+def _api_get(params):
+    query = {'format': 'json', 'formatversion': '2'}
+    query.update(params)
+    url = API_URL + '?' + urlencode(query)
+    last = ''
+    for attempt in range(3):
+        if attempt:
+            time.sleep(2 * attempt)
+        try:
+            page = Fetcher.get(url, impersonate='chrome', timeout=30000)
+            RUN_STATS['api_calls'] += 1
+            data = json.loads(response_body_bytes(page).decode('utf-8', 'replace'))
+            if isinstance(data, dict) and 'error' in data:
+                last = str(data['error'])
+            else:
+                return data
+        except Exception as e:
+            last = f'{type(e).__name__}: {e}'
+    raise RuntimeError(f'MediaWiki API 请求失败: {last}')
+
+
+def fetch_template_fingerprint():
+    """全部模板(NS 10)与模块(NS 828)的最新 revid 指纹；任一变化则触发全量刷新。"""
+    parts = []
+    for ns in (10, 828):
+        cont = None
+        for _ in range(200):
+            params = {'action': 'query', 'generator': 'allpages', 'gapnamespace': ns,
+                      'gaplimit': 50, 'prop': 'revisions', 'rvprop': 'ids'}
+            if cont:
+                params['gapcontinue'] = cont
+            data = _api_get(params)
+            for p in data.get('query', {}).get('pages', []):
+                revs = p.get('revisions') or []
+                if revs:
+                    parts.append(f"{p.get('pageid')}:{revs[0].get('revid')}")
+            cont = (data.get('continue') or {}).get('gapcontinue')
+            if not cont:
+                break
+    return hashlib.sha256('\n'.join(sorted(parts)).encode('utf-8')).hexdigest()
+
+
+def load_revids(titles):
+    """批量查询 标题 -> 最新 revid；查询失败的标题不进入结果（调用方按未命中处理，重新抓取）。"""
+    if OFFLINE:
+        return {}
+    result = {}
+    titles = list(dict.fromkeys(t for t in titles if t))
+    for i in range(0, len(titles), API_BATCH):
+        batch = titles[i:i + API_BATCH]
+        try:
+            data = _api_get({'action': 'query', 'prop': 'revisions', 'rvprop': 'ids',
+                             'titles': '|'.join(batch), 'redirects': 1})
+        except Exception as e:
+            print(f"[警告] revid 批量查询失败（本批按全量抓取）：{e}")
+            continue
+        q = data.get('query', {})
+        pages = {p.get('title'): p for p in q.get('pages', [])}
+        normalized = {x.get('from'): x.get('to') for x in q.get('normalized', [])}
+        redirects = {x.get('from'): x.get('to') for x in q.get('redirects', [])}
+        for title in batch:
+            final = normalized.get(title, title)
+            final = redirects.get(final, final)
+            page = pages.get(final)
+            revs = (page or {}).get('revisions') or []
+            if page and not page.get('missing') and revs:
+                result[title] = revs[0].get('revid')
+    return result
+
+
+def init_cache():
+    global STATE, TEMPLATE_FP, FORCE_REFRESH
+    STATE = _load_state()
+    prev = STATE.get('template_fp')
+    if OFFLINE:
+        TEMPLATE_FP = prev or ''
+        FORCE_REFRESH = False
+        print("[缓存] 离线模式：不访问网络，只读取 .cache/")
+        return
+    try:
+        fp = fetch_template_fingerprint()
+    except Exception as e:
+        print(f"[警告] 模板/模块指纹获取失败，本次仅按页面 revid 增量：{e}")
+        TEMPLATE_FP = prev or ''
+        FORCE_REFRESH = False
+        return
+    TEMPLATE_FP = fp
+    FORCE_REFRESH = bool(prev and prev != fp)
+    if FORCE_REFRESH:
+        print("[缓存] 检测到模板/模块变化，本次全量刷新页面")
+    elif prev:
+        print("[缓存] 模板/模块未变化，按 revid 增量抓取")
+    else:
+        print("[缓存] 首次建立本地缓存")
+
+
+def commit_state():
+    if OFFLINE or not TEMPLATE_FP:
+        return
+    save_state(TEMPLATE_FP)
+
+
+def get_page(kind, key, url, is_ok, parse, revid=None, refresh=False):
+    """带两级缓存的页面获取：解析结果缓存 -> 原始 HTML 缓存 -> 网络 -> Firecrawl Local。
+
+    未拿到通过 is_ok 的页面时返回 None，绝不把限流简化页交给解析器。
+    """
+    if not refresh:
+        cached = get_cached_parsed(kind, key, revid)
+        if cached is not _MISSING:
+            RUN_STATS['cache_hits'] += 1
+            return cached
+    if OFFLINE:
+        return None
+    page = None
+    if not refresh and not FORCE_REFRESH and revid is not None:
+        page = load_raw_cache(url, revid)
+        if page is not None and not is_ok(page):
+            page = None
+        if page is not None:
+            RUN_STATS['raw_cache_hits'] += 1
+    if page is None:
+        page = fetch_with_retry(url, is_ok)
+    if page is None:
+        return None
+    if revid is not None:
+        save_raw_cache(url, revid, response_body_bytes(page))
+    data = parse(page, key)
+    if revid is not None:
+        save_parsed_cache(kind, key, revid, data)
+    return data
+
+
+# ====================== 抓取底层（自适应限流 + Firecrawl 兜底） ======================
+class AdaptiveLimiter:
+    """按限流情况降低并发/拉长间隔，连续成功后缓慢恢复。"""
+
+    def __init__(self, max_workers=MAX_WORKERS, delay=REQUEST_DELAY):
+        self._cond = threading.Condition()
+        self._active = 0
+        self._max_active = max_workers
+        self._delay = delay
+        self._streak = 0
+        self.throttles = 0
+
+    @contextmanager
+    def slot(self):
+        with self._cond:
+            while self._active >= self._max_active:
+                self._cond.wait()
+            self._active += 1
+            delay = self._delay
+        try:
+            time.sleep(delay)
+            yield
+        finally:
+            with self._cond:
+                self._active -= 1
+                self._cond.notify_all()
+
+    def on_success(self):
+        with self._cond:
+            self._streak += 1
+            if self._streak >= 12:
+                self._streak = 0
+                if self._max_active < MAX_WORKERS:
+                    self._max_active += 1
+                    self._cond.notify_all()
+                self._delay = max(REQUEST_DELAY, self._delay * 0.8)
+
+    def on_throttled(self, retry_after=0.0):
+        with self._cond:
+            self.throttles += 1
+            self._streak = 0
+            self._max_active = max(1, self._max_active - 1)
+            self._delay = min(MAX_REQUEST_DELAY, max(self._delay * 1.5, 1.0))
+            if retry_after:
+                self._delay = max(self._delay, min(float(retry_after), MAX_REQUEST_DELAY))
+        RUN_STATS['throttled'] += 1
+
+    def snapshot(self):
+        with self._cond:
+            return {'max_active': self._max_active, 'delay': round(self._delay, 2),
+                    'throttles': self.throttles}
+
+
+LIMITER = AdaptiveLimiter()
+
+
 def fetch(url, stealth=False, timeout=20000):
     """统一入口：默认 Fetcher，stealth=True 时走 StealthyFetcher（带浏览器）"""
     if stealth:
@@ -152,33 +504,88 @@ def fetch(url, stealth=False, timeout=20000):
     return Fetcher.get(url, impersonate='chrome', timeout=timeout)
 
 
+def fetch_firecrawl_local(url):
+    """Scrapling / Stealthy 都失败时，用本地 Firecrawl Local 取 rawHtml 兜底。"""
+    if not FIRECRAWL_BIN or not os.path.isfile(FIRECRAWL_BIN):
+        return None
+    cmd = [FIRECRAWL_BIN, 'scrape', url, '--format', 'rawHtml', '--full-page',
+           '--timeout', '30000']
+    env = os.environ.copy()
+    env.setdefault('FIRECRAWL_CLOUD', 'off')
+    kwargs = {}
+    if os.name == 'nt':
+        kwargs['creationflags'] = getattr(subprocess, 'CREATE_NO_WINDOW', 0)
+    try:
+        proc = subprocess.run(cmd, capture_output=True, text=True, encoding='utf-8',
+                              errors='replace', timeout=60, env=env, **kwargs)
+        RUN_STATS['firecrawl_tries'] += 1
+        if proc.returncode != 0:
+            return None
+        payload = json.loads(proc.stdout)
+        html = (payload.get('data') or {}).get('rawHtml') if payload.get('success') else ''
+        return Selector(html, url=url) if html else None
+    except Exception as e:
+        print(f"  [Firecrawl Local 失败] {url}: {type(e).__name__}")
+        return None
+
+
+def _retry_after(page):
+    try:
+        value = (getattr(page, 'headers', None) or {}).get('Retry-After')
+        return float(value) if value else 0.0
+    except (TypeError, ValueError):
+        return 0.0
+
+
 def fetch_with_retry(url, is_ok, retries=RETRY_TIMES):
-    """抓取直到 is_ok(page) 为真。
+    """抓取直到 is_ok(page) 为真；全部失败返回 None（不解析坏页）。
 
     BWiki 限流时返回 HTTP 200 的「简化页」，必须由调用方用 is_ok 判定内容是否完整。
-    重试仍失败则换 StealthyFetcher 兜底一次。
+    退避重试仍失败则换 StealthyFetcher 一次，再失败用 Firecrawl Local 兜底。
     """
-    last = None
     for attempt in range(retries):
         if attempt:
-            time.sleep(random.uniform(2, 4) * attempt)
-        time.sleep(REQUEST_DELAY)
+            time.sleep(random.uniform(1.5, 3.0) * attempt)
+        wait = 0.0
         try:
-            page = fetch(url)
+            with LIMITER.slot():
+                RUN_STATS['requests'] += 1
+                page = fetch(url)
             if is_ok(page):
+                LIMITER.on_success()
+                RUN_STATS['ok'] += 1
                 return page
-            last = page
+            wait = _retry_after(page)
+            RUN_STATS['retries'] += 1
+            print(f"  [重试 {attempt + 1}/{retries}] 页面不完整（疑似限流）: {url}")
         except Exception as e:
+            RUN_STATS['retries'] += 1
             print(f"  [重试 {attempt + 1}/{retries}] {url} 异常: {type(e).__name__}")
-    # 兜底：换浏览器内核再试一次
+        LIMITER.on_throttled(wait)
+    # 兜底 1：换浏览器内核
     try:
-        page = fetch(url, stealth=True)
+        with LIMITER.slot():
+            RUN_STATS['stealth_tries'] += 1
+            page = fetch(url, stealth=True)
         if is_ok(page):
+            LIMITER.on_success()
+            RUN_STATS['stealth_success'] += 1
             return page
-        last = page
     except Exception as e:
         print(f"  [StealthyFetcher 失败] {url}: {type(e).__name__}")
-    return last
+    LIMITER.on_throttled()
+    # 兜底 2：Firecrawl Local（rawHtml 交回现有解析器）
+    page = fetch_firecrawl_local(url)
+    if page is not None:
+        try:
+            if is_ok(page):
+                RUN_STATS['firecrawl_success'] += 1
+                print(f"  [Firecrawl Local 兜底成功] {url}")
+                return page
+        except Exception:
+            pass
+    print(f"  [放弃] 页面抓取失败（不解析坏页）: {url}")
+    return None
 
 
 def text_of(node, selector):
@@ -208,17 +615,25 @@ class Spider:
         self.name = name
         self.max_workers = max_workers
 
-    def _one(self, item, is_ok, parse):
+    def _one(self, item, is_ok, parse, revid_of=None, kind=None):
         key, url = item
+        if kind:
+            data = get_page(kind, key, url, is_ok, parse, revid=(revid_of or {}).get(key))
+            return key, data
         page = fetch_with_retry(url, is_ok)
         return key, (parse(page, key) if page is not None else None)
 
-    def run(self, targets, is_ok, parse):
-        """targets: [(key, url), ...] -> {key: parse结果}"""
-        print(f"\n[{self.name}] 共 {len(targets)} 个页面，{self.max_workers} 并发开始抓取")
+    def run(self, targets, is_ok, parse, revid_of=None, kind=None):
+        """targets: [(key, url), ...] -> {key: parse结果}
+
+        传入 kind 时优先复用本地解析缓存 / HTML 缓存，只对 revid 变化或缓存缺失的页面联网。
+        """
+        mode = '（增量缓存）' if kind else ''
+        print(f"\n[{self.name}] 共 {len(targets)} 个页面，最多 {self.max_workers} 并发{mode}开始抓取")
         results, failed = {}, []
         with ThreadPoolExecutor(max_workers=self.max_workers) as ex:
-            futures = {ex.submit(self._one, t, is_ok, parse): t[0] for t in targets}
+            futures = {ex.submit(self._one, t, is_ok, parse, revid_of, kind): t[0]
+                       for t in targets}
             for i, fut in enumerate(as_completed(futures), 1):
                 key, data = fut.result()
                 if data:
@@ -229,12 +644,12 @@ class Spider:
                     print(f"  进度 {i}/{len(futures)}，空/失败 {len(failed)}")
 
         if failed:
-            print(f"[{self.name}] {len(failed)} 个疑似被限流，改为串行补抓...")
+            print(f"[{self.name}] {len(failed)} 个页面缺失，改为串行补抓...")
             url_of = {k: u for k, u in targets}
             still = []
             for i, key in enumerate(failed, 1):
                 time.sleep(SERIAL_GAP)
-                _, data = self._one((key, url_of[key]), is_ok, parse)
+                _, data = self._one((key, url_of[key]), is_ok, parse, revid_of, kind)
                 if data:
                     results[key] = data
                     print(f"  [{i}/{len(failed)}] {key} 补抓成功")
@@ -310,25 +725,20 @@ def parse_spirit_list(page, _key=None):
 
 def crawl_spirits():
     print(f"\n===== 抓取精灵图鉴 =====")
-    page = fetch_with_retry(SPIRIT_URL, lambda p: bool(p.css('.npc-card')))
-    if page is None:
+    revids = load_revids(['精灵图鉴'])
+    rows = get_page('spirits_list', '精灵图鉴', SPIRIT_URL,
+                    lambda p: bool(p.css('.npc-card')), parse_spirit_list,
+                    revid=revids.get('精灵图鉴'))
+    if not rows:
         print("精灵图鉴页抓取失败")
         return []
-    cards = page.css('.npc-card')
-    rows = parse_spirit_list(page)
-    ignored = len(cards) - len(rows)
-    print(f"解析到 {len(rows)} 条精灵数据" +
-          (f"（忽略 {ignored} 条占位/重复卡片）" if ignored else ""))
+    print(f"解析到 {len(rows)} 条精灵数据")
     return rows
 
 
 # ====================== 技能图鉴 ======================
-def crawl_skill_links():
-    """返回 [(技能名, url), ...]"""
-    page = fetch_with_retry(SKILL_URL, lambda p: bool(p.css('.nrc-skill-catalog-card')))
-    if page is None:
-        print("技能图鉴页抓取失败")
-        return []
+def parse_skill_links(page, _key=None):
+    """解析技能图鉴页，返回 [[技能名, url], ...]（可 JSON 缓存）。"""
     cards = page.css('.nrc-skill-catalog-card')
     links = {}
     for c in cards:
@@ -344,8 +754,20 @@ def crawl_skill_links():
         if not href.startswith('http'):
             href = 'https://wiki.biligame.com' + href
         links.setdefault(name, href)
+    return [[n, u] for n, u in links.items()]
+
+
+def crawl_skill_links():
+    """返回 [(技能名, url), ...]，技能图鉴页走 revid 缓存。"""
+    revids = load_revids(['技能图鉴'])
+    links = get_page('skill_links', '技能图鉴', SKILL_URL,
+                     lambda p: bool(p.css('.nrc-skill-catalog-card')), parse_skill_links,
+                     revid=revids.get('技能图鉴'))
+    if not links:
+        print("技能图鉴页抓取失败")
+        return []
     print(f"技能图鉴去重后共 {len(links)} 个技能")
-    return [(n, u) for n, u in links.items()]
+    return [(n, u) for n, u in links]
 
 
 def parse_skill_detail(page, skill_name):
@@ -362,14 +784,16 @@ def parse_skill_detail(page, skill_name):
     if sd:
         el = (sd[0].attrib.get('data-sd-element') or '').strip()
         detail['技能属性'] = el.replace('系', '').strip()
+        detail['技能类型'] = text_of(page, '.sd-s-category')
         for st in page.css('.sd-s-stat'):
             label = ''.join(t.strip() for t in st.css('.sd-s-stat-label::text').getall() if t.strip())
             value = ''.join(t.strip() for t in st.css('.sd-s-stat-value::text').getall() if t.strip())
             if '威力' in label:
                 detail['威力'] = value
-            elif '耗能' in label:
+            elif '耗' in label:                 # 新版标签为「能耗」，旧逻辑写死了「耗能」
                 detail['耗能'] = value
         detail['技能描述'] = text_of(page, '.sd-s-description-text')
+        detail['风味文本'] = text_of(page, '.sd-s-flavor')
         return detail
 
     tags = page.css('.nrc-skill-tags')
@@ -411,8 +835,8 @@ def crawl_skills(old_skills=None):
     「谁能学这个技能」由精灵页产出（skill_sources.csv），覆盖面更全
     （技能页 30733 对 ⊂ 精灵页 30750 对），所以这里不解析来源。
 
-    增量模式（传入 old_skills）：仅抓取「新增技能」与「属性为空的旧技能」，
-    其余直接复用旧数据，避免全量重抓 ~600 个技能页触发 wiki 限流。
+    增量模式（传入 old_skills）：只抓「新增、页面 revid 变化、关键字段为空、本地无缓存」的技能，
+    其余直接复用解析缓存 / 旧数据，避免全量重抓 ~600 个技能页触发 wiki 限流。
     """
     print(f"\n===== 抓取技能图鉴 =====")
     links = crawl_skill_links()
@@ -421,29 +845,40 @@ def crawl_skills(old_skills=None):
     url_of = {n: BASE + quote(n) for n, _ in links}
     link_names = [n for n, _ in links]
     old_map = {r['技能名称']: r for r in (old_skills or [])}
+    revids = load_revids(link_names)
+
+    def complete(row):
+        return isinstance(row, dict) and bool(
+            row.get('技能属性') and row.get('技能类型') and row.get('耗能'))
+
+    base, need = {}, []
     if old_skills:
-        need = [n for n in link_names
-                if n not in old_map or not old_map[n].get('技能属性')]
-        base = {n: old_map[n] for n in link_names
-                if n in old_map and old_map[n].get('技能属性')}
+        for n in link_names:
+            rv = revids.get(n)
+            cached = get_cached_parsed('skill', n, rv) if rv is not None else _MISSING
+            if n in old_map and complete(old_map[n]) and complete(cached):
+                base[n] = cached
+            else:
+                need.append(n)
     else:
         need = link_names
-        base = {}
-    print(f"[增量] 技能需抓取 {len(need)}（新增+属性为空），复用 {len(base)}")
-    got = Spider('技能详情').run([(n, url_of[n]) for n in need], skill_ok, parse_skill_detail)
+    print(f"[增量] 技能需抓取 {len(need)}（新增/revid 变化/字段为空/无缓存），复用 {len(base)}")
+    got = Spider('技能详情').run([(n, url_of[n]) for n in need], skill_ok, parse_skill_detail,
+                              revid_of=revids, kind='skill')
     # 限流增量重试：批量并发后，限流页（属性为空）通常已解除，单独轻量补抓
     missing = [n for n in need if not (got.get(n) or {}).get('技能属性')]
     if missing:
         print(f"[技能] {len(missing)} 个属性为空，限流冷却后单独补抓...")
         time.sleep(SERIAL_GAP)
         for i, n in enumerate(missing, 1):
-            page = fetch_with_retry(url_of[n], skill_ok, retries=4)
-            if page is not None:
-                got[n] = parse_skill_detail(page, n)
+            data = get_page('skill', n, url_of[n], skill_ok, parse_skill_detail,
+                            revid=revids.get(n), refresh=True)
+            if data is not None:
+                got[n] = data
             if i % 20 == 0 or i == len(missing):
                 print(f"  补抓 {i}/{len(missing)}")
-    rows = list(base.values())
-    # 本次没抓到（限流）的技能沿用旧记录，避免被误判成「wiki 已删除」
+    rows = [base[n] for n in link_names if n in base]
+    # 本次没抓到（限流/无缓存离线）的技能沿用旧记录，避免被误判成「wiki 已删除」
     rows += [d for n in need for d in [got.get(n) or old_map.get(n)] if d]
     print(f"技能档案共 {len(rows)} 条")
     return rows
@@ -683,8 +1118,9 @@ def crawl_sources(names):
     """
     print(f"\n===== 抓取精灵详情页（技能表 + 进化链）=====")
     targets = [(n, BASE + quote(n)) for n in names]
-    got = Spider('精灵技能表').run(
-        targets, lambda p: bool(p.css('.roco-sk-card') or p.css('.sd-p-skill-card')), parse_pet_full)
+    revids = load_revids(names)
+    ok = lambda p: bool(p.css('.roco-sk-card') or p.css('.sd-p-skill-card'))
+    got = Spider('精灵技能表').run(targets, ok, parse_pet_full, revid_of=revids, kind='pet')
     # 增量重试：技能与进化链均为空的精灵页，多半是被限流，冷却后单独补抓
     url_of = {n: u for n, u in targets}
     missing = [n for n in names
@@ -693,11 +1129,10 @@ def crawl_sources(names):
         print(f"[精灵] {len(missing)} 个技能/进化链为空，限流冷却后单独补抓...")
         time.sleep(SERIAL_GAP)
         for i, n in enumerate(missing, 1):
-            page = fetch_with_retry(url_of[n],
-                                    lambda p: bool(p.css('.roco-sk-card') or p.css('.sd-p-skill-card')),
-                                    retries=4)
-            if page is not None:
-                got[n] = parse_pet_full(page, n)
+            data = get_page('pet', n, url_of[n], ok, parse_pet_full,
+                            revid=revids.get(n), refresh=True)
+            if data is not None:
+                got[n] = data
             if i % 20 == 0 or i == len(missing):
                 print(f"  补抓 {i}/{len(missing)}")
     skills, evo_by, catalog = [], {}, []
@@ -725,10 +1160,20 @@ def read_csv(path, fields=None):
 
 
 def save_csv(data, path, fields):
-    with open(path, 'w', newline='', encoding='utf-8-sig') as f:
-        w = csv.DictWriter(f, fieldnames=fields)
-        w.writeheader()
-        w.writerows(data)
+    """先写同目录临时文件再原子替换，避免写一半/进程中断留下坏 CSV。"""
+    tmp = _tmp_path(path)
+    try:
+        with open(tmp, 'w', newline='', encoding='utf-8-sig') as f:
+            w = csv.DictWriter(f, fieldnames=fields)
+            w.writeheader()
+            w.writerows(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     print(f"已保存 {path}（{len(data)} 条）")
 
 
@@ -752,8 +1197,54 @@ def save_xlsx(data, path, fields, sheet='精灵图鉴'):
             cell = str(r.get(field, ''))
             width = max(width, sum(2 if ord(ch) > 127 else 1 for ch in cell))
         ws.column_dimensions[get_column_letter(idx)].width = min(width + 4, 30)
-    wb.save(path)
+    tmp = _tmp_path(path) + '.xlsx'
+    try:
+        wb.save(tmp)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
     print(f"已保存 {path}（{len(data)} 条）")
+
+
+SOURCE_ORDER = {'自学': 0, '技能石': 1, '血脉': 2, '传说': 3}
+
+
+def _spirit_order(spirits):
+    return {r.get('精灵名称', ''): i for i, r in enumerate(sort_spirits(spirits))}
+
+
+def sort_skills(rows):
+    return sorted(rows, key=lambda r: (r.get('技能名称', ''),))
+
+
+def sort_sources(rows, spirits):
+    """按精灵顺序 → 来源类型 → 技能名排序，避免每次新增都追加到文件末尾造成大 diff。"""
+    order = _spirit_order(spirits)
+    return sorted(rows, key=lambda r: (
+        order.get(r.get('精灵名称', ''), 10 ** 9),
+        SOURCE_ORDER.get(r.get('来源类型', ''), 99),
+        r.get('技能名称', ''), r.get('获取条件', '')))
+
+
+def sort_catalog(rows, spirits):
+    """按精灵顺序 → 页面原始顺序（data-order）排序，保证 skill_catalog.csv 顺序稳定。"""
+    order = _spirit_order(spirits)
+
+    def key(r):
+        seq = str(r.get('顺序', ''))
+        return (order.get(r.get('精灵名称', ''), 10 ** 9),
+                int(seq) if seq.isdigit() else 10 ** 9,
+                r.get('来源类型', ''), r.get('技能名称', ''), r.get('技能ID', ''))
+
+    return sorted(rows, key=key)
+
+
+def sort_features(rows):
+    return sorted(rows, key=lambda r: (str(r.get('特性编号', '')), r.get('特性名称', '')))
 
 
 # ====================== 合并（最近两次快照 + 覆盖更新 + 缺失淘汰）======================
@@ -786,8 +1277,7 @@ def save_snapshot(keys_by_table):
     path = os.path.join(SNAP_DIR, f'snapshot_{time.time_ns():020d}.json')
     payload = {'time': time.strftime('%Y-%m-%d %H:%M:%S'),
                'tables': {t: sorted(keys) for t, keys in keys_by_table.items()}}
-    with open(path, 'w', encoding='utf-8') as f:
-        json.dump(payload, f, ensure_ascii=False)
+    _atomic_write_text(path, json.dumps(payload, ensure_ascii=False))
     files = snapshot_files()
     for old in files[:-SNAP_KEEP]:
         try:
@@ -819,7 +1309,8 @@ def merge_table(table, old, new, prev_keys=None):
     key = TABLE_KEYS[table]
     old_map = {key(r): r for r in old}
     new_map = {key(r): r for r in new}
-    prev = old_map.keys() if prev_keys is None else prev_keys
+    # 离线模式只允许用缓存补齐/更新，绝不做缺失淘汰
+    prev = old_map.keys() if (prev_keys is None or OFFLINE) else prev_keys
     merged, added, updated, pending, dropped = {}, [], 0, 0, []
     for k, row in old_map.items():
         if k in new_map:
@@ -835,6 +1326,9 @@ def merge_table(table, old, new, prev_keys=None):
         if k not in merged:
             merged[k] = row
             added.append(row)
+    MERGE_STATS[table] = {'old': len(old_map), 'fetched': len(new_map), 'updated': updated,
+                          'added': len(added), 'pending': pending, 'dropped': len(dropped),
+                          'dropped_sample': dropped[:20]}
     print(f"[{table}] 更新 {updated} / 新增 {len(added)} / 本次缺失待观察 {pending} / "
           f"连续两次缺失淘汰 {len(dropped)}")
     if dropped:
@@ -1032,7 +1526,7 @@ def sort_evo(rows):
 
 
 # ====================== 特性图鉴 ======================
-def parse_feature_catalog(page):
+def parse_feature_catalog(page, _key=None):
     """解析特性图鉴页，返回 (特性表行, 精灵名 -> (特性名, 特性介绍)) 映射。
 
     .nrc-feature-catalog-card 上有：
@@ -1103,13 +1597,16 @@ def mark_traits(spirits, owners_map):
 
 
 def crawl_features():
-    """抓取特性图鉴页（一次静态请求即可覆盖全部特性与拥有精灵）"""
+    """抓取特性图鉴页（一次静态请求 / 缓存即可覆盖全部特性与拥有精灵）"""
     print("\n===== 抓取特性图鉴 =====")
-    page = fetch_with_retry(FEATURE_URL, lambda p: bool(p.css('.nrc-feature-catalog-card')))
-    if page is None:
+    revids = load_revids(['特性图鉴'])
+    data = get_page('feature_list', '特性图鉴', FEATURE_URL,
+                    lambda p: bool(p.css('.nrc-feature-catalog-card')),
+                    parse_feature_catalog, revid=revids.get('特性图鉴'))
+    if not data:
         print("特性图鉴页抓取失败")
         return [], {}
-    rows, owners_map = parse_feature_catalog(page)
+    rows, owners_map = data
     print(f"解析到 {len(rows)} 个特性，覆盖 {len(owners_map)} 个精灵名")
     return rows, owners_map
 
@@ -1275,6 +1772,110 @@ def diff_report(old_spirits, new_spirits, old_skills, new_skills):
     print("  说明：本次缺失的条目会与上一份快照比对，连续两次都读不到才从表中移除")
 
 
+# ====================== 写前校验 / 更新摘要 ======================
+EMPTY_FIELD_RULES = {
+    'spirits': ('主属性', '特性'),
+    'skills': ('技能属性', '技能类型', '耗能'),
+    'sources': ('精灵名称', '技能名称'),
+    'stones': ('序号', '条件'),
+    'features': ('特性名称',),
+    'catalog': ('精灵名称', '技能名称'),
+}
+
+
+def preflight(old, new, fresh=None, required=None, force=None):
+    """写前熔断检查；返回阻塞写入的问题列表（--force 时忽略并返回空列表）。"""
+    force = FORCE if force is None else force
+    problems = []
+    for table in (required or ()):
+        if not new.get(table):
+            problems.append(f'{table}: 写入结果为空')
+    for table, rows in (fresh or {}).items():
+        if not rows:
+            problems.append(f'{table}: 本次抓取解析为 0 条')
+    for table, rows in new.items():
+        old_rows = old.get(table) or []
+        if old_rows and len(rows) < len(old_rows) * (1 - MAX_DROP_RATIO):
+            pct = (1 - len(rows) / len(old_rows)) * 100
+            problems.append(f'{table}: 行数 {len(old_rows)} -> {len(rows)}，下降 {pct:.1f}% '
+                            f'超过 {int(MAX_DROP_RATIO * 100)}%')
+        fields = EMPTY_FIELD_RULES.get(table)
+        if rows and fields:
+            for field in fields:
+                empty = sum(1 for r in rows if not str(r.get(field, '') or '').strip())
+                ratio = empty / len(rows)
+                if ratio > MAX_EMPTY_RATIO:
+                    problems.append(f'{table}.{field}: 空值 {empty}/{len(rows)} '
+                                    f'（{ratio:.1%}）超过 {MAX_EMPTY_RATIO:.0%}')
+    if problems and force:
+        print("[--force] 忽略以下熔断项：")
+        for p in problems:
+            print(f"  - {p}")
+        return []
+    return problems
+
+
+def write_update_summary(status, stats, issues, started_at, problems=None):
+    """生成 update_summary.json / .md，汇总变化、体检、抓取与限流统计。"""
+    duration = round(time.time() - started_at, 1)
+    payload = {
+        'time': time.strftime('%Y-%m-%d %H:%M:%S'),
+        'status': status,
+        'duration_seconds': duration,
+        'force': FORCE,
+        'offline': OFFLINE,
+        'template_reset': FORCE_REFRESH,
+        'tables': MERGE_STATS,
+        'stats': stats or {},
+        'issues': issues or [],
+        'problems': problems or [],
+        'network': {k: RUN_STATS.get(k, 0) for k in (
+            'requests', 'ok', 'retries', 'throttled', 'stealth_tries', 'stealth_success',
+            'firecrawl_tries', 'firecrawl_success', 'api_calls', 'cache_hits',
+            'raw_cache_hits')},
+        'limiter': LIMITER.snapshot(),
+    }
+    _atomic_write_text(SUMMARY_JSON, json.dumps(payload, ensure_ascii=False, indent=1))
+
+    lines = ['# 更新摘要', '',
+             f"- 时间：{payload['time']}",
+             f"- 状态：{status}",
+             f"- 耗时：{duration} 秒",
+             f"- 模式：{'离线缓存' if OFFLINE else '在线'}"
+             f"{' / --force' if FORCE else ''}"
+             f"{' / 模板变化全量刷新' if FORCE_REFRESH else ''}",
+             '', '## 表变化', '',
+             '| 表 | 旧行数 | 本次抓取 | 更新 | 新增 | 缺失待观察 | 淘汰 |',
+             '| --- | ---: | ---: | ---: | ---: | ---: | ---: |']
+    for table, info in MERGE_STATS.items():
+        lines.append(f"| {table} | {info.get('old', 0)} | {info.get('fetched', 0)} | "
+                     f"{info.get('updated', 0)} | {info.get('added', 0)} | "
+                     f"{info.get('pending', 0)} | {info.get('dropped', 0)} |")
+    lines += ['', '## 数据统计', '']
+    for k, v in (stats or {}).items():
+        lines.append(f'- {k}: {v}')
+    net = payload['network']
+    lines += ['', '## 抓取统计', '',
+              f"- 请求 {net['requests']}（成功 {net['ok']}，重试 {net['retries']}，"
+              f"限流/异常 {net['throttled']}）",
+              f"- StealthyFetcher 尝试 {net['stealth_tries']} / 成功 {net['stealth_success']}；"
+              f"Firecrawl Local 尝试 {net['firecrawl_tries']} / 成功 {net['firecrawl_success']}",
+              f"- 解析缓存命中 {net['cache_hits']}；原始 HTML 缓存命中 {net['raw_cache_hits']}；"
+              f"MediaWiki API 调用 {net['api_calls']}",
+              f"- 当前限流器：并发上限 {payload['limiter']['max_active']}，"
+              f"请求间隔 {payload['limiter']['delay']}s，累计限流 {payload['limiter']['throttles']}"]
+    if problems:
+        lines += ['', '## 熔断问题（未写入）', '']
+        lines += [f'- {p}' for p in problems]
+    if issues:
+        lines += ['', '## 体检问题', '']
+        lines += [f'- {s}' for s in issues]
+    else:
+        lines += ['', '## 体检问题', '', '- 无']
+    _atomic_write_text(SUMMARY_MD, '\n'.join(lines) + '\n')
+    print(f"更新摘要已写出: {SUMMARY_JSON} / {SUMMARY_MD}")
+
+
 # ====================== 主流程 ======================
 def write_all(spirits, skills, sources, combined, evo, stones, label,
               features=None, catalog=None):
@@ -1290,13 +1891,16 @@ def write_all(spirits, skills, sources, combined, evo, stones, label,
         save_csv(features, F_FEATURES, FEATURE_FIELDS)
     if catalog is not None:
         save_csv(catalog, F_CATALOG, CATALOG_FIELDS)
-    check_data(spirits, skills, sources, combined, evo, stones, label, features, catalog)
+    return check_data(spirits, skills, sources, combined, evo, stones, label,
+                      features, catalog)
 
 
 def run_update():
-    """抓取 → 体检 → 合并 → 复检（以本次抓取为准，连续两次缺失才淘汰）"""
+    """抓取 → 体检 → 合并 → 写前校验 → 原子写入 → 复检（以本次抓取为准，连续两次缺失才淘汰）"""
+    started = time.time()
+    init_cache()
     print("=" * 60)
-    print("运行：体检 → 抓取 → 合并 → 复检")
+    print("运行：增量抓取 → 合并 → 写前校验 → 原子写入 → 复检")
     print("=" * 60)
     prev = load_prev_snapshot()
     if prev is None:
@@ -1328,11 +1932,14 @@ def run_update():
     # 技能详情页最先生效：趁 wiki 限流滑动窗口干净，其内置的限流增量重试才能成功；
     # 否则在精灵/来源高压抓取之后，窗口持续发热，技能属性会大量缺失。
     print("\n[冷却] 等待 wiki 限流窗口重置...")
-    time.sleep(SERIAL_GAP * 5)
+    if not OFFLINE:
+        time.sleep(SERIAL_GAP * 5)
     new_skills = crawl_skills(old_skills)
     new_spirits = sort_spirits(crawl_spirits())
     if not new_spirits or not new_skills:
-        print("本次抓取为空，未改动数据文件")
+        problems = ['本次抓取为空（精灵或技能），未改动数据文件']
+        print(problems[0])
+        write_update_summary('aborted', {}, [], started, problems)
         return
     new_sources, new_evo_by, new_catalog = crawl_sources([r['精灵名称'] for r in new_spirits])
     new_features, _ = crawl_features()
@@ -1340,6 +1947,7 @@ def run_update():
     if old_spirits:
         diff_report(old_spirits, new_spirits, old_skills, new_skills)
 
+    MERGE_STATS.clear()
     pk = prev or {}
     print("\n===== 合并（覆盖更新 + 两次缺失淘汰）=====")
     spirits, k_spirits = merge_table('spirits', old_spirits, new_spirits, pk.get('spirits'))
@@ -1356,9 +1964,10 @@ def run_update():
         new_stones = []
     stones, k_stones = merge_table('stones', old_stones, new_stones, pk.get('stones'))
     stones.sort(key=lambda r: (int(r['序号']) if str(r['序号']).isdigit() else 10 ** 9,
-                               r.get('精灵名称', '')))
+                               r.get('精灵名称', ''), r.get('条件', '')))
     mark_quest(spirits, sources, stones)
     features, k_features = merge_table('features', old_features, new_features, pk.get('features'))
+    features = sort_features(features)
     mark_traits(spirits, owners_map_from_features(features))
     catalog, k_catalog = merge_table('catalog', old_catalog, new_catalog, pk.get('catalog'))
 
@@ -1372,11 +1981,41 @@ def run_update():
         evo, k_evo = merge_table('evo', old_evo, new_evo, pk.get('evo'))
         evo = sort_evo(evo)
 
-    write_all(spirits, skills, sources, build_combined(spirits, sources, stones),
-              evo, stones, '合并后复检', features, catalog)
-    save_snapshot({'spirits': k_spirits, 'skills': k_skills, 'sources': k_sources,
-                   'stones': k_stones, 'evo': k_evo, 'features': k_features,
-                   'catalog': k_catalog})
+    # 输出排序稳定，避免新增条目只追加在文件末尾导致 git diff 越来越大
+    spirits = sort_spirits(spirits)
+    skills = sort_skills(skills)
+    sources = sort_sources(sources, spirits)
+    catalog = sort_catalog(catalog, spirits)
+    combined = build_combined(spirits, sources, stones)
+
+    old_map = {'spirits': old_spirits, 'skills': old_skills, 'sources': old_sources,
+               'stones': old_stones, 'features': old_features, 'catalog': old_catalog,
+               'evo': old_evo}
+    new_map = {'spirits': spirits, 'skills': skills, 'sources': sources,
+               'stones': stones, 'features': features, 'catalog': catalog, 'evo': evo}
+    fresh = {'spirits': new_spirits, 'skills': new_skills, 'sources': new_sources,
+             'stones': new_stones, 'features': new_features, 'catalog': new_catalog}
+    problems = preflight(old_map, new_map, fresh=fresh,
+                         required=('spirits', 'skills', 'sources', 'stones',
+                                   'features', 'catalog'))
+    if problems:
+        print("\n[熔断] 写前校验未通过，未写入任何数据文件：")
+        for p in problems:
+            print(f"  - {p}")
+        write_update_summary('aborted', {}, [], started, problems)
+        return
+
+    check_data(spirits, skills, sources, combined, evo, stones, '写前复检', features, catalog)
+    stats, issues = write_all(spirits, skills, sources, combined, evo, stones,
+                              '合并后复检', features, catalog)
+    if OFFLINE:
+        print("[离线] 跳过快照保存与缓存状态提交")
+    else:
+        save_snapshot({'spirits': k_spirits, 'skills': k_skills, 'sources': k_sources,
+                       'stones': k_stones, 'evo': k_evo, 'features': k_features,
+                       'catalog': k_catalog})
+        commit_state()
+    write_update_summary('success', stats, issues, started)
     print("\n更新完成")
 
 
@@ -1397,40 +2036,74 @@ def run_check():
 
 def run_rebuild():
     """不联网，用已有 CSV 重算合并表与「技能石课题」列，并据当前规则重算进化链特殊标记"""
-    spirits = read_csv(F_SPIRITS, SPIRIT_FIELDS)
-    skills = read_csv(F_SKILLS, SKILL_FIELDS)
+    spirits = sort_spirits(read_csv(F_SPIRITS, SPIRIT_FIELDS))
+    skills = sort_skills(read_csv(F_SKILLS, SKILL_FIELDS))
     sources = read_csv(F_SOURCES, SOURCE_FIELDS)
     evo = sort_evo(enrich_evo_no(flag_evo_special(read_csv(F_EVO, EVO_FIELDS)), spirits))
     if not spirits or not sources:
         print("缺少数据文件，请先运行 nrc_scraper.py")
         return
+    sources = sort_sources(sources, spirits)
     stones = read_csv(F_STONES, STONE_FIELDS) if os.path.exists(F_STONES) else None
+    if stones:
+        stones.sort(key=lambda r: (int(r['序号']) if str(r['序号']).isdigit() else 10 ** 9,
+                                   r.get('精灵名称', ''), r.get('条件', '')))
     mark_quest(spirits, sources, stones)
-    features = read_csv(F_FEATURES, FEATURE_FIELDS)
+    features = sort_features(read_csv(F_FEATURES, FEATURE_FIELDS))
     if features:
         mark_traits(spirits, owners_map_from_features(features))
+    catalog = sort_catalog(read_csv(F_CATALOG, CATALOG_FIELDS), spirits)
+    new_map = {'spirits': spirits, 'skills': skills, 'sources': sources,
+               'catalog': catalog, 'features': features}
+    problems = preflight({}, new_map, required=('spirits', 'sources'))
+    if problems:
+        print("[熔断] 写前校验未通过，未改动数据文件：")
+        for p in problems:
+            print(f"  - {p}")
+        return
     write_all(spirits, skills, sources, build_combined(spirits, sources, stones), evo, stones,
-              '重建后复检', features or None)
+              '重建后复检', features or None, catalog or None)
 
 
 def run_features():
     """只抓特性图鉴：写出特性表，并给精灵档案补「特性」「特性介绍」两列。
 
-    只发一次静态请求，不重抓 662 个精灵页；不写快照，避免影响其它表的淘汰判定。
+    只发一次静态请求（或读缓存），不重抓精灵页；不写快照，避免影响其它表的淘汰判定。
     """
+    init_cache()
+    old_features = read_csv(F_FEATURES, FEATURE_FIELDS)
     features, owners_map = crawl_features()
     if not features:
         print("未解析到特性，未改动数据文件")
         return
-    save_csv(features, F_FEATURES, FEATURE_FIELDS)
+    features = sort_features(features)
     spirits = [r for r in read_csv(F_SPIRITS, SPIRIT_FIELDS)
                if not is_placeholder(r.get('精灵名称', ''))]
     if not spirits:
+        problems = preflight({'features': old_features}, {'features': features},
+                             fresh={'features': features}, required=('features',))
+        if problems:
+            for p in problems:
+                print(f"  - {p}")
+            return
+        save_csv(features, F_FEATURES, FEATURE_FIELDS)
+        commit_state()
         print("未找到精灵图鉴数据，已单独写出特性表")
         return
-    mark_traits(sort_spirits(spirits), owners_map)
+    spirits = sort_spirits(spirits)
+    mark_traits(spirits, owners_map)
+    problems = preflight({'spirits': spirits, 'features': old_features},
+                         {'spirits': spirits, 'features': features},
+                         fresh={'features': features}, required=('features',))
+    if problems:
+        print("[熔断] 写前校验未通过，未改动数据文件：")
+        for p in problems:
+            print(f"  - {p}")
+        return
+    save_csv(features, F_FEATURES, FEATURE_FIELDS)
     save_csv(spirits, F_SPIRITS, SPIRIT_FIELDS)
     save_xlsx(spirits, F_SPIRITS_XLSX, SPIRIT_FIELDS)
+    commit_state()
     covered = sum(1 for r in spirits if r.get('特性'))
     print(f"特性表 {len(features)} 行已保存；精灵表 {len(spirits)} 行，"
           f"其中 {covered} 行已填特性 / 特性介绍")
@@ -1461,13 +2134,15 @@ def run_normalize():
 
 
 def run_skillcatalog():
-    """抓取全部精灵页，生成 / 刷新「精灵技能总表」（不动其它表、不写快照）。
+    """增量抓取精灵页，生成 / 刷新「精灵技能总表」（不动其它表、不写快照）。
 
     以精灵为单位整体替换：本次抓到技能卡的精灵用最新列表（版本改动后旧技能自然消失），
     抓取失败的精灵沿用旧记录，避免限流把整只精灵的技能清空。
     """
-    names = [r['精灵名称'] for r in read_csv(F_SPIRITS, SPIRIT_FIELDS)
-             if not is_placeholder(r.get('精灵名称', ''))]
+    init_cache()
+    spirits = sort_spirits([r for r in read_csv(F_SPIRITS, SPIRIT_FIELDS)
+                            if not is_placeholder(r.get('精灵名称', ''))])
+    names = [r['精灵名称'] for r in spirits]
     if not names:
         print("未找到精灵图鉴数据，请先运行 nrc_scraper.py")
         return
@@ -1489,7 +2164,16 @@ def run_skillcatalog():
             merged.extend(old_by.get(name, []))
             if old_by.get(name):
                 kept.append(name)
+    merged = sort_catalog(merged, spirits)
+    problems = preflight({'catalog': old}, {'catalog': merged},
+                         fresh={'catalog': catalog}, required=('catalog',))
+    if problems:
+        print("[熔断] 写前校验未通过，未改动数据文件：")
+        for p in problems:
+            print(f"  - {p}")
+        return
     save_csv(merged, F_CATALOG, CATALOG_FIELDS)
+    commit_state()
     blood = sum(1 for r in merged if r.get('血脉属性'))
     print(f"技能总表 {len(merged)} 行 / {len({r['精灵名称'] for r in merged})} 个精灵，"
           f"其中 {blood} 行带血脉属性；本次抓取缺失、沿用旧数据的精灵 {len(kept)} 个")
@@ -1504,7 +2188,7 @@ def extract_skill_stones(html):
     """从图鉴课题聚合页解析技能石课题。
 
     数据内嵌在静态 HTML 的 book="..." 属性里（HTML 实体转义 JSON），
-    一次静态请求即可覆盖全部 466 物种，无需分页 / 渲染。
+    一次静态请求即可覆盖全部物种，无需分页 / 渲染。
     每个 handbook：number(序号) / name(物种名) / topics[]，
     其中 category=='skill' 的 topic 即技能石课题。
     """
@@ -1532,26 +2216,44 @@ def extract_skill_stones(html):
     return rows
 
 
+def parse_stones_page(page, _key=None):
+    return extract_skill_stones(response_text(page))
+
+
 def crawl_skill_stones():
-    """抓取图鉴课题聚合页并解析全部技能石课题（静态请求即可，覆盖全量）"""
-    url = "https://wiki.biligame.com/nrc/%E5%9B%BE%E9%89%B4%E8%AF%BE%E9%A2%98"
+    """抓取图鉴课题聚合页并解析全部技能石课题（静态请求 + 缓存即可覆盖全量）"""
     print("抓取图鉴课题聚合页（技能石）...")
-    page = fetch(url, stealth=False)            # 静态包已含全量数据，无需渲染
-    body = getattr(page, 'body', b'') or b''
-    if isinstance(body, str):
-        body = body.encode('utf-8')
-    html = body.decode('utf-8', 'ignore')
-    rows = extract_skill_stones(html)
-    rows.sort(key=lambda r: (int(r['序号']) if str(r['序号']).isdigit() else 10 ** 9, r['精灵名称']))
+    revids = load_revids(['图鉴课题', '模板:图鉴课题'])
+    # 聚合页模板超限时返回的是合法占位页，不能当限流重试；先单次取回，无数据再回退模板页
+    rows = get_page('stones', '图鉴课题', QUEST_URL, lambda p: True, parse_stones_page,
+                    revid=revids.get('图鉴课题'))
+    if not rows:
+        print("聚合页未解析到课题（可能模板超限），改抓模板页...")
+        rows = get_page('stones', '模板:图鉴课题', QUEST_TPL_URL,
+                        lambda p: bool(extract_skill_stones(response_text(p))),
+                        parse_stones_page, revid=revids.get('模板:图鉴课题'))
+    rows = rows or []
+    rows.sort(key=lambda r: (int(r['序号']) if str(r['序号']).isdigit() else 10 ** 9,
+                             r['精灵名称'], r.get('条件', '')))
     return rows
 
 
 def run_skillstones():
+    init_cache()
     rows = crawl_skill_stones()
     if not rows:
         print("未解析到任何技能石课题")
         return
+    old = read_csv(F_STONES, STONE_FIELDS)
+    problems = preflight({'stones': old}, {'stones': rows},
+                         fresh={'stones': rows}, required=('stones',))
+    if problems:
+        print("[熔断] 写前校验未通过，未改动数据文件：")
+        for p in problems:
+            print(f"  - {p}")
+        return
     save_csv(rows, F_STONES, STONE_FIELDS)
+    commit_state()
     species = len({r['序号'] for r in rows if str(r['序号']).isdigit()})
     print(f"已写出 {F_STONES}：{len(rows)} 行（{species} 个物种）")
 
@@ -1628,9 +2330,20 @@ def validate_skill_stones():
 
 
 def main():
-    setup_logging()
+    global FORCE, OFFLINE
     args = sys.argv[1:]
-    mode = args[0] if args else 'update'
+    FORCE = '--force' in args
+    OFFLINE = '--offline' in args
+    unknown = [a for a in args if a.startswith('--') and a not in ('--force', '--offline')]
+    if unknown:
+        print(f"未知选项: {', '.join(unknown)}\n")
+        print(__doc__)
+        return
+    RUN_STATS.clear()
+    MERGE_STATS.clear()
+    setup_logging()
+    positional = [a for a in args if not a.startswith('--')]
+    mode = positional[0] if positional else 'update'
     if mode == 'update':
         run_update()
     elif mode == 'check':
